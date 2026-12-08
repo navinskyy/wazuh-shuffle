@@ -425,6 +425,12 @@ When `/` passes about 90%, OpenSearch goes read-only, Shuffle can't save, and Wa
 
 ---
 
+## Credits
+
+Built and tested by [HayzeuMagic](https://github.com/HayzeuMagic): the Wazuh → Shuffle → DFIR-IRIS lab setup, its fixes and its documentation.
+
+---
+
 ## References
 
 - [Wazuh documentation](https://documentation.wazuh.com/)
