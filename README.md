@@ -28,9 +28,10 @@
 10. [Part 7: Build the AlertBoard Dashboard](#-part-7--build-the-alertboard-dashboard)
 11. [Part 8: Brute-Force Attack Test](#-part-8--brute-force-attack-test)
 12. [Part 9: n8n Creates Alerts in Wazuh (optional)](#-part-9-n8n-creates-alerts-in-wazuh-optional)
-13. [Troubleshooting](#-troubleshooting)
-14. [Lessons Learned](#-lessons-learned)
-15. [Next Labs](#-next-labs)
+13. [Part 10: Shuffle Creates Tickets in DFIR-IRIS](#-part-10-shuffle-creates-tickets-in-dfir-iris)
+14. [Troubleshooting](#-troubleshooting)
+15. [Lessons Learned](#-lessons-learned)
+16. [Next Labs](#-next-labs)
 
 ---
 
@@ -79,6 +80,7 @@ flowchart LR
 | Shuffle OpenSearch | `9201/tcp` | **Remapped** from 9200 to avoid the conflict |
 | **AlertBoard** | `8088/tcp` | `http://<VM_IP>:8088` — custom dashboard |
 | n8n (optional) | `5678/tcp` | `http://<VM_IP>:5678` — see [Part 9](#-part-9-n8n-creates-alerts-in-wazuh-optional) |
+| DFIR-IRIS | `8443/tcp` | `https://<VM_IP>:8443` — ticketing, see [Part 10](#-part-10-shuffle-creates-tickets-in-dfir-iris) |
 
 ---
 
@@ -581,6 +583,211 @@ Change the logic in **Build Wazuh event**, or add nodes before it. For example, 
 
 ---
 
+## 🎫 Part 10: Shuffle Creates Tickets in DFIR-IRIS
+
+Until now Shuffle only copied each alert somewhere else, so Wazuh and the destination held the same data. In this part Shuffle does real SOAR work: it **filters** the alerts, **summarizes** each important one, and opens a **ticket** in [DFIR-IRIS](https://dfir-iris.org), a free, self-hosted incident response platform. The analyst then works the ticket in IRIS: assign it, add notes, and close it or escalate it to a case. Repeat hits from the same attacker go into the ticket that's already open instead of creating new ones.
+
+```mermaid
+flowchart LR
+    C[🛡️ Wazuh Manager] -->|integration: shuffle<br/>level ≥ 5| W[🔗 Shuffle Webhook<br/>:3001]
+    W --> S[🧮 build_summary<br/>filter + summary]
+    S --> T[🎫 iris_ticket]
+    T -->|open ticket for this IP?| Q{IRIS search}
+    Q -->|no| N[POST /alerts/add<br/>new ticket]
+    Q -->|yes| M[comment on<br/>open ticket]
+    N --> I[(🗂️ DFIR-IRIS<br/>:8443)]
+    M --> I
+```
+
+| What Shuffle adds | How |
+|---|---|
+| **Filter** | Only rule level **10+** (or rule `5712`) becomes a ticket. Level 5–9 alerts stay in Wazuh only. |
+| **Summary** | Title like *sshd: brute force … from 203.0.113.9 on localhost*, plus severity, rule, host, user, MITRE technique, time and the raw log line. |
+| **Severity mapping** | Wazuh level 7–9 → Medium, 10–12 → High, 13+ → Critical. |
+| **De-duplication** | A ticket is keyed by source IP (or by rule + host when there's no IP). While that ticket is *New*, *Assigned*, *In progress* or *Pending*, repeats are added to it as comments. Once you close it, the next hit opens a new ticket. |
+| **IOC and asset** | The source IP is attached as an `ip-src` IOC and the host as an asset, so IRIS can link related tickets. |
+
+| File | What it is |
+|---|---|
+| [`iris/build_summary.py`](iris/build_summary.py) | Code for the **build_summary** node: filter, severity, summary and de-dup key |
+| [`iris/iris_ticket.py`](iris/iris_ticket.py) | Code for the **iris_ticket** node: finds an open ticket or creates one through the IRIS API |
+
+> [!NOTE]
+> IRIS has two levels: **alerts** (the ticket queue, under *Alerts*) and **cases** (full investigations, with timeline, IOCs, tasks and notes). Shuffle creates alerts. When one is real, click **Escalate** in IRIS to turn it into a case, or **Merge** it into an existing case.
+
+> [!IMPORTANT]
+> IRIS adds about **2 GB of RAM** (PostgreSQL, RabbitMQ, the web app, a worker and nginx) and about **3 GB of disk** for the images. Check `free -h` and `df -h /` first. You want at least 3 GB of RAM *available* before you start it.
+
+### 10.1 Install DFIR-IRIS
+
+Wazuh's dashboard already owns port `443`, so IRIS runs on **`8443`**. Run each line on its own:
+
+```bash
+free -h
+```
+```bash
+df -h /
+```
+```bash
+cd ~
+```
+```bash
+git clone https://github.com/dfir-iris/iris-web.git
+```
+```bash
+cd ~/iris-web
+```
+```bash
+git checkout v2.4.29
+```
+```bash
+cp .env.model .env
+```
+
+Set the port, replace the default secrets, and choose the admin password and API key:
+
+```bash
+sed -i 's/^INTERFACE_HTTPS_PORT=.*/INTERFACE_HTTPS_PORT=8443/' .env
+```
+```bash
+sed -i "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=$(openssl rand -hex 16)/" .env
+```
+```bash
+sed -i "s/^POSTGRES_ADMIN_PASSWORD=.*/POSTGRES_ADMIN_PASSWORD=$(openssl rand -hex 16)/" .env
+```
+```bash
+sed -i "s/^IRIS_SECRET_KEY=.*/IRIS_SECRET_KEY=$(openssl rand -hex 32)/" .env
+```
+```bash
+sed -i "s/^IRIS_SECURITY_PASSWORD_SALT=.*/IRIS_SECURITY_PASSWORD_SALT=$(openssl rand -hex 16)/" .env
+```
+```bash
+echo "IRIS_ADM_PASSWORD=Iris-$(openssl rand -hex 6)" >> .env
+```
+```bash
+echo "IRIS_ADM_API_KEY=$(openssl rand -hex 32)" >> .env
+```
+
+Check the result. You should see port `8443`, no `__MUST_BE_CHANGED__`, and one admin password and API key:
+
+```bash
+grep -E '^(INTERFACE_HTTPS_PORT|POSTGRES_PASSWORD|POSTGRES_ADMIN_PASSWORD|IRIS_ADM_PASSWORD|IRIS_ADM_API_KEY)=' .env
+```
+
+**Save the `IRIS_ADM_PASSWORD` and `IRIS_ADM_API_KEY` values.** You need the password to log in and the API key for Shuffle. IRIS reads both only on its **first** start.
+
+Pull the images and start IRIS (the pull takes a few minutes):
+
+```bash
+docker compose pull
+```
+```bash
+docker compose up -d
+```
+```bash
+docker compose ps
+```
+
+All five containers (`iriswebapp_app`, `iriswebapp_worker`, `iriswebapp_db`, `iriswebapp_rabbitmq`, `iriswebapp_nginx`) should be `Up`. The app needs about a minute to finish its first start. Follow it with `docker logs -f iriswebapp_app`, press **Ctrl+C** when you see it listening, then check the API:
+
+```bash
+KEY=$(grep '^IRIS_ADM_API_KEY=' ~/iris-web/.env | cut -d= -f2)
+```
+```bash
+curl -sk -H "Authorization: Bearer $KEY" https://localhost:8443/api/ping
+```
+
+Expect `"message": "pong"` and `"status": "success"` in the reply.
+
+Open **`https://<VM_IP>:8443`** in your browser, accept the self-signed certificate, and log in as **`administrator`** with the `IRIS_ADM_PASSWORD` value.
+
+> [!TIP]
+> There's no firewalld step. IRIS's nginx is a Docker container, and Docker-published ports bypass firewalld (see [Part 3](#-part-3--install-docker)). So you also don't need to restart Docker here.
+
+### 10.2 Create a test ticket by hand
+
+This proves the API works before Shuffle is involved. Run it in the same shell as `KEY` above:
+
+```bash
+curl -sk -X POST https://localhost:8443/alerts/add -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d '{"alert_title":"API test ticket","alert_description":"Created with curl","alert_source":"curl","alert_severity_id":3,"alert_status_id":2,"alert_customer_id":1}'
+```
+
+Expect `"status": "success"` and an `alert_id`. In IRIS, open **Alerts** in the left menu, and *API test ticket* is there. You can delete it with the trash icon.
+
+### 10.3 Add the two nodes to the Shuffle workflow
+
+Open the `wazuh alerts` workflow from [Part 5](#-part-5--create-the-shuffle-workflow).
+
+1. If you no longer use AlertBoard, delete the **Http 1** node: click it, then the trash icon.
+2. In the left panel, search **Shuffle Tools** and drag it onto the canvas. Connect **Webhook 1 → Shuffle Tools 1**.
+3. Click the new node and set:
+   - **Name (label):** `build_summary` (exactly this; the next node refers to it by name)
+   - **Find actions:** `Execute python`
+   - **code:** paste the whole of [`iris/build_summary.py`](iris/build_summary.py)
+4. Click the **🏁 flag** icon on `build_summary` so it's the **start node**.
+5. Drag a second **Shuffle Tools** onto the canvas and connect **build_summary → Shuffle Tools 2**. Set:
+   - **Name (label):** `iris_ticket`
+   - **Find actions:** `Execute python`
+   - **code:** paste the whole of [`iris/iris_ticket.py`](iris/iris_ticket.py)
+6. In the `iris_ticket` code, change the two lines at the top to your values:
+
+   ```python
+   IRIS_URL = "https://208.8.8.33:8443"
+   IRIS_API_KEY = "paste-the-IRIS_ADM_API_KEY-value-here"
+   ```
+
+7. Click **Save**, then reload the page (F5) and confirm both code fields are still there.
+
+The quickest way to get the files on screen for copying is to open them on GitHub and click **Copy raw file**. Copy and paste in your host's browser, not the VMware console.
+
+> [!CAUTION]
+> Shuffle treats every `$` and every `{{` in a code field as its own variable or template. The only `$` in each file is the intentional one (`$exec` and `$build_summary.message`). If you change the code, don't add others.
+
+> [!TIP]
+> To change which alerts become tickets, edit the three settings at the top of `build_summary`: `MIN_LEVEL` (default `10`), `ALWAYS_RULES` (default `["5712"]`) and `SKIP_RULES`.
+
+### 10.4 Test it, layer by layer
+
+**1. Shuffle → IRIS with a fake alert.** Send a fake brute-force alert to the webhook. Replace `<ID>` with your webhook ID, and use the same webhook URL you put in `ossec.conf`:
+
+```bash
+curl -X POST http://<VM_IP>:3001/api/v1/hooks/webhook_<ID> -H "Content-Type: application/json" -d '{"all_fields":{"timestamp":"2026-12-08T13:00:00.000+0800","rule":{"level":10,"id":"5712","description":"sshd: brute force trying to get access to the system. Non existent user.","groups":["sshd"],"mitre":{"id":["T1110"],"tactic":["Credential Access"],"technique":["Brute Force"]}},"agent":{"id":"000","name":"localhost.localdomain"},"data":{"srcip":"203.0.113.9","srcuser":"admin"},"full_log":"sshd: Invalid user admin from 203.0.113.9 port 4444","id":"test-1"}}'
+```
+
+In Shuffle → workflow → **Debug**, open the new run:
+- `build_summary` shows `"skip": false` and the summary.
+- `iris_ticket` shows `"action": "created"` and an `alert_id`.
+
+In IRIS → **Alerts**, there's a **High** ticket *sshd: brute force trying to get access to the system. Non existent user from 203.0.113.9 on localhost.localdomain*. Click it to see the summary, the `203.0.113.9` IOC, the host asset and the raw Wazuh alert.
+
+**2. De-duplication.** Run the same `curl` again. This time `iris_ticket` shows `"action": "commented"` with the same `alert_id`, and the ticket in IRIS has a new comment (the 💬 icon) instead of a second ticket.
+
+**3. Filter.** Send a low-level alert. `build_summary` shows `"skip": true`, and `iris_ticket` shows `"action": "skipped"`. Nothing new appears in IRIS:
+
+```bash
+curl -X POST http://<VM_IP>:3001/api/v1/hooks/webhook_<ID> -H "Content-Type: application/json" -d '{"all_fields":{"rule":{"level":5,"id":"5760","description":"sshd: authentication failed"},"agent":{"id":"000","name":"localhost.localdomain"},"data":{"srcip":"203.0.113.9"}}}'
+```
+
+**4. End to end.** Rerun the SSH brute force from [Part 8](#-part-8--brute-force-attack-test), ideally from another machine so the source IP is a real one. The `5712` alert reaches Shuffle and a ticket for that IP appears in IRIS within a few seconds.
+
+**5. Work the ticket.** In IRIS, open the ticket, set the status to **In progress**, assign it to yourself, and add a note. When you're done, close it with a resolution such as *True Positive Without Impact*, or click **Escalate** to make it a case. After it's closed, the next brute force from that IP opens a new ticket.
+
+### 10.5 Optional: notify someone too
+
+`iris_ticket` prints `summary_text` and `link`, so a notification node can reuse them. Drag any Shuffle app after `iris_ticket` (Email, Slack, Teams, Telegram, or **Http** to a webhook you own) and use:
+
+| Variable | Value |
+|---|---|
+| `$iris_ticket.message.action` | `created`, `commented` or `skipped` |
+| `$iris_ticket.message.title` | Ticket title |
+| `$iris_ticket.message.severity` | `High`, `Critical`, … |
+| `$iris_ticket.message.summary_text` | The full multi-line summary |
+| `$iris_ticket.message.link` | Link to the ticket in IRIS |
+
+To notify only for new tickets, click the arrow into the notification node and add a **condition**: `$iris_ticket.message.action` *equals* `created`.
+
+---
+
 ## 🩺 Troubleshooting
 
 <details>
@@ -731,6 +938,24 @@ curl -X POST http://<VM_IP>:3001/api/v1/hooks/webhook_<ID> \
 If `curl` to the webhook creates a Shuffle run but Wazuh alerts don't, check `<level>` and `hook_url` in `ossec.conf`.
 </details>
 
+<details>
+<summary><b>DFIR-IRIS: no ticket appears</b></summary>
+
+Open the run in Shuffle → **Debug** and read the `iris_ticket` output:
+- `"action": "skipped"`: the alert was below `MIN_LEVEL`. That's the filter working.
+- `could not read build_summary output`: the first node isn't labelled exactly `build_summary`, or it failed. Check its output.
+- `HTTP 401` or `Permission denied`: wrong `IRIS_API_KEY`. Compare it with `grep IRIS_ADM_API_KEY ~/iris-web/.env`.
+- `Connection refused` or a timeout: IRIS isn't up, or `IRIS_URL` is wrong. Check `docker compose ps` in `~/iris-web` and `curl -sk https://<VM_IP>:8443/api/ping` from the VM.
+
+If `IRIS_ADM_PASSWORD` or `IRIS_ADM_API_KEY` was added to `.env` **after** the first start, IRIS ignored it. Copy the key from IRIS instead: top right → your user → **My settings** → **API Key**.
+</details>
+
+<details>
+<summary><b>DFIR-IRIS: "port is already allocated" on start</b></summary>
+
+Something else uses `8443`. Find it with `ss -tlnp | grep 8443`, pick another free port, change `INTERFACE_HTTPS_PORT` in `~/iris-web/.env`, and run `docker compose up -d` again. Don't use `443`, which belongs to the Wazuh dashboard.
+</details>
+
 ---
 
 ## 🧠 Lessons Learned
@@ -757,6 +982,7 @@ If `curl` to the webhook creates a Shuffle run but Wazuh alerts don't, check `<l
 | 5 | "Block this IP?" approval before blocking | Human-in-the-loop |
 | 6 | Severity routing (critical → page, low → dashboard only) | Conditional actions |
 | 7 | Daily alert summary via Schedule trigger | Scheduled automation |
+| 8 | Add AbuseIPDB reputation to each IRIS ticket | Enrichment in the ticket |
 
 ---
 
@@ -767,6 +993,7 @@ If `curl` to the webhook creates a Shuffle run but Wazuh alerts don't, check `<l
 - [Shuffle documentation](https://shuffler.io/docs)
 - [Shuffle GitHub](https://github.com/Shuffle/Shuffle)
 - [n8n Docker install](https://docs.n8n.io/hosting/installation/docker/)
+- [DFIR-IRIS documentation](https://docs.dfir-iris.org/) and [iris-web on GitHub](https://github.com/dfir-iris/iris-web)
 - [Python http.server](https://docs.python.org/3/library/http.server.html)
 
 ---
