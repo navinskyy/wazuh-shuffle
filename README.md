@@ -27,7 +27,7 @@
 9. [Part 6: Connect Wazuh to Shuffle](#-part-6--connect-wazuh-to-shuffle)
 10. [Part 7: Build the AlertBoard Dashboard](#-part-7--build-the-alertboard-dashboard)
 11. [Part 8: Brute-Force Attack Test](#-part-8--brute-force-attack-test)
-12. [Part 9: Use n8n Instead of Shuffle (optional)](#-part-9-use-n8n-instead-of-shuffle-optional)
+12. [Part 9: n8n Creates Alerts in Wazuh (optional)](#-part-9-n8n-creates-alerts-in-wazuh-optional)
 13. [Troubleshooting](#-troubleshooting)
 14. [Lessons Learned](#-lessons-learned)
 15. [Next Labs](#-next-labs)
@@ -78,7 +78,7 @@ flowchart LR
 | Shuffle UI (HTTPS) | `3443/tcp` | `https://<VM_IP>:3443` |
 | Shuffle OpenSearch | `9201/tcp` | **Remapped** from 9200 to avoid the conflict |
 | **AlertBoard** | `8088/tcp` | `http://<VM_IP>:8088` — custom dashboard |
-| n8n (optional) | `5678/tcp` | `http://<VM_IP>:5678` — see [Part 9](#-part-9-use-n8n-instead-of-shuffle-optional) |
+| n8n (optional) | `5678/tcp` | `http://<VM_IP>:5678` — see [Part 9](#-part-9-n8n-creates-alerts-in-wazuh-optional) |
 
 ---
 
@@ -478,25 +478,32 @@ done
 
 ---
 
-## 🔁 Part 9: Use n8n Instead of Shuffle (optional)
+## 🔁 Part 9: n8n Creates Alerts in Wazuh (optional)
 
-[n8n](https://n8n.io) is a self-hosted, drag-and-drop automation tool. It can take Shuffle's place in the middle of the pipeline: Wazuh sends every alert to an n8n webhook, and an n8n workflow decides which ones become alerts on AlertBoard. Nobody creates alerts by hand, and you change the logic by dragging nodes instead of editing code.
+[n8n](https://n8n.io) is a self-hosted, drag-and-drop automation tool. In this part it replaces both Shuffle and AlertBoard: Wazuh sends its alerts to n8n, and n8n creates **new alerts back in Wazuh** that you see in the Wazuh dashboard. You change the logic by editing nodes in n8n, and nobody creates alerts by hand.
 
 ```mermaid
 flowchart LR
-    C[🛡️ Wazuh Manager] -->|integration: custom-n8n<br/>full alert JSON| N[🔁 n8n Webhook<br/>:5678]
+    C[🛡️ Wazuh Manager] -->|integration: custom-n8n<br/>alert JSON| N[🔁 n8n Webhook<br/>:5678]
     N --> X[Normalize alert] --> F{Level ≥ 5?}
-    F -->|yes| A[📊 AlertBoard<br/>POST /api/alerts]
+    F -->|yes| B[Build Wazuh event] --> T[Get API token] --> E[POST /events<br/>Wazuh API :55000]
+    E -->|rules 100200-100203| C
     F -->|no| I[Ignore]
 ```
 
-Everything for this part is in the [`n8n/`](n8n) folder:
+How it works:
+1. `custom-n8n` (a Wazuh integration) POSTs each alert to the n8n webhook.
+2. The n8n workflow filters it and decides the severity and title. For example, SSH brute force (rule `5712`) becomes **high**: *Brute force from 208.8.8.1 as admin against localhost*.
+3. n8n sends a JSON event to the Wazuh API's [`POST /events`](https://documentation.wazuh.com/current/user-manual/api/use-cases.html) endpoint.
+4. Wazuh decodes it, and the rules in `n8n_rules.xml` raise an alert with group `n8n`: level 3 for low, 7 for medium, 12 for high and 15 for critical.
+5. `custom-n8n` never sends `n8n` alerts back to n8n, so alerts can't loop.
 
 | File | What it is |
 |---|---|
 | [`n8n/docker-compose.yml`](n8n/docker-compose.yml) | Runs n8n on port `5678` with a persistent volume |
 | [`n8n/custom-n8n.py`](n8n/custom-n8n.py) | Wazuh integration that POSTs each alert to n8n (standard library only) |
-| [`n8n/wazuh-alerts-workflow.json`](n8n/wazuh-alerts-workflow.json) | Ready-made workflow to import: Webhook → Normalize → Level filter → AlertBoard |
+| [`n8n/n8n_rules.xml`](n8n/n8n_rules.xml) | Wazuh rules `100200`–`100203` for the alerts n8n creates |
+| [`n8n/wazuh-to-wazuh-workflow.json`](n8n/wazuh-to-wazuh-workflow.json) | Workflow to import: Webhook → Normalize → Level filter → Build event → Wazuh API |
 
 ### 9.1 Start n8n
 ```bash
@@ -507,15 +514,13 @@ docker compose up -d
 ```
 Open **`http://<VM_IP>:5678`** and create the owner account.
 
-### 9.2 Import the workflow
-1. **Workflows → Create Workflow**, then **⋯ → Import from File** and pick `n8n/wazuh-alerts-workflow.json`.
-2. Click **Save**, then flip the **Active** toggle (top right). Only active workflows listen on the production URL.
-3. Open the **Wazuh alert (webhook)** node and copy the **Production URL**. It looks like `http://<VM_IP>:5678/webhook/wazuh-alert`.
+### 9.2 Install the Wazuh rules
+```bash
+cp n8n/n8n_rules.xml /var/ossec/etc/rules/n8n_rules.xml
+chown wazuh:wazuh /var/ossec/etc/rules/n8n_rules.xml
+```
 
-> [!TIP]
-> The **Create alert on AlertBoard** node posts to `http://host.docker.internal:8088/api/alerts`, which is AlertBoard on the VM as seen from inside the n8n container. If AlertBoard runs elsewhere, change that URL.
-
-### 9.3 Install the Wazuh integration
+### 9.3 Install the integration
 Custom integrations must be named `custom-*`. Reuse the `shuffle` launcher, which runs the `.py` file of the same name with Wazuh's bundled Python:
 ```bash
 cp n8n/custom-n8n.py /var/ossec/integrations/custom-n8n.py
@@ -524,7 +529,7 @@ chown root:wazuh /var/ossec/integrations/custom-n8n*
 chmod 750 /var/ossec/integrations/custom-n8n*
 ```
 
-Add this block to `/var/ossec/etc/ossec.conf` next to the Shuffle one (back it up first, same rules as [Part 6](#-part-6--connect-wazuh-to-shuffle)):
+Add this block to `/var/ossec/etc/ossec.conf` (back it up first, same rules as [Part 6](#-part-6--connect-wazuh-to-shuffle)):
 ```xml
   <integration>
     <name>custom-n8n</name>
@@ -533,28 +538,46 @@ Add this block to `/var/ossec/etc/ossec.conf` next to the Shuffle one (back it u
     <alert_format>json</alert_format>
   </integration>
 ```
-Wazuh's `level` is set low on purpose: n8n's **Level 5 or higher?** node is now the real filter, so you tune noise from the n8n canvas. Unlike the `shuffle` integration, `custom-n8n` does not skip rule `5710`, so single failed SSH logins reach n8n too.
-
+**Remove the Shuffle `<integration>` block** if you no longer use Shuffle. Otherwise Wazuh keeps trying it and fills `ossec.log` with errors. Then restart:
 ```bash
 systemctl restart wazuh-manager && systemctl is-active wazuh-manager
 ```
 
-> [!NOTE]
-> Keep or remove the Shuffle `<integration>` block. With both, each alert goes to both tools and AlertBoard shows it twice.
+### 9.4 Import the workflow
+1. In n8n: **Workflows → Create Workflow → ⋯ → Import from File** and pick `n8n/wazuh-to-wazuh-workflow.json`.
+2. Open **Get Wazuh API token** → *Credential for Basic Auth* → **Create new**. Use a Wazuh API user, for example `wazuh-wui` with its password from `wazuh-passwords.txt` (see [Part 2](#-part-2--install-wazuh-all-in-one)). Save.
+3. **Save** the workflow and flip **Active** on (top right). Only active workflows listen on the production URL `http://<VM_IP>:5678/webhook/wazuh-alert`.
 
-### 9.4 Test it
-```bash
-# 1. n8n webhook directly (should add a row on AlertBoard)
-curl -X POST http://<VM_IP>:5678/webhook/wazuh-alert -H "Content-Type: application/json" \
-  -d '{"rule":{"level":10,"id":"5712","description":"n8n test"},"agent":{"name":"demo"},"data":{"srcip":"203.0.113.9","srcuser":"admin"}}'
+> [!TIP]
+> The API nodes call `https://host.docker.internal:55000`, which is the VM itself as seen from the n8n container. If Wazuh runs on another machine, change both URLs.
 
-# 2. The real thing: rerun the brute force from Part 8, then watch
-tail -f /var/ossec/logs/integrations.log     # custom-n8n only logs here on errors
+### 9.5 Test it, layer by layer
+**1. The rules alone.** This test needs no n8n. Run `/var/ossec/bin/wazuh-logtest`, paste the line below, and expect **rule 100202, level 12**, *n8n [high]: Test alert from n8n*:
+```json
+{"integration":"n8n","srcip":"203.0.113.9","n8n":{"severity":"high","title":"Test alert from n8n","source_rule_id":"5712"}}
 ```
-In n8n, the **Executions** tab shows every alert that came in and which branch it took.
+Press Ctrl+C to quit.
 
-### 9.5 Extend it by dragging nodes
-Add nodes after **Normalize alert** to build the [Next Labs](#-next-labs) without code: an **HTTP Request** to AbuseIPDB for IP reputation, a **Switch** on `severity` to page only on High/Critical, **Send Email** or **Telegram** for notifications, or a ticket in Jira / TheHive.
+**2. Wazuh API → alert.** This checks that the API accepts events:
+```bash
+TOKEN=$(curl -sk -u 'wazuh-wui:<PASSWORD>' -X POST "https://localhost:55000/security/user/authenticate?raw=true")
+curl -sk -X POST https://localhost:55000/events -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"events":["{\"integration\":\"n8n\",\"n8n\":{\"severity\":\"high\",\"title\":\"API test\"}}"]}'
+grep '"n8n"' /var/ossec/logs/alerts/alerts.json | tail -1
+```
+Expect `"All events were forwarded to analisysd"` and an alert line with `API test`.
+
+**3. n8n → Wazuh.** Send a fake brute-force alert to the n8n webhook:
+```bash
+curl -X POST http://<VM_IP>:5678/webhook/wazuh-alert -H "Content-Type: application/json" \
+  -d '{"rule":{"level":10,"id":"5712","description":"sshd: brute force","groups":["sshd"]},"agent":{"name":"localhost"},"data":{"srcip":"203.0.113.9","srcuser":"admin"}}'
+```
+In n8n's **Executions** tab, every node should be green. In the Wazuh dashboard → **Threat Hunting** (set the time range!), search `rule.groups:n8n`. You should see *n8n [high]: Brute force from 203.0.113.9 as admin against localhost*.
+
+**4. End to end.** Rerun the SSH brute force from [Part 8](#-part-8--brute-force-attack-test). The real `5712` alert goes to n8n, and a matching `n8n [high]` alert appears under `rule.groups:n8n` a few seconds later. If nothing arrives, check `tail /var/ossec/logs/integrations.log` (`custom-n8n` logs only on errors) and `grep -i n8n /var/ossec/logs/ossec.log`.
+
+### 9.6 Extend it by dragging nodes
+Change the logic in **Build Wazuh event**, or add nodes before it. For example, an **HTTP Request** to AbuseIPDB can raise an IP with a bad reputation to `critical`, a **Switch** can send High/Critical alerts to **Send Email** or **Telegram** as well, and an extra API call to Wazuh's active response can block the IP.
 
 ---
 

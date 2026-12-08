@@ -7,7 +7,8 @@ Wazuh's integrator runs this for every alert at or above <level> and passes:
   argv[3] = <hook_url> (the n8n webhook URL)
 
 The full alert is POSTed as JSON, unchanged, so the n8n workflow decides
-what to keep, enrich and turn into an alert. Standard library only.
+what to keep, enrich and turn into a new Wazuh alert. Alerts that n8n
+created itself are skipped to avoid a loop. Standard library only.
 """
 import json
 import sys
@@ -31,6 +32,11 @@ def main(argv):
     alert_file, hook_url = argv[1], argv[3]
     with open(alert_file) as f:
         alert = json.load(f)
+
+    # Alerts that n8n itself created (rules 100200-100203, group "n8n") must not
+    # be sent back to n8n, or every alert would loop forever.
+    if "n8n" in (alert.get("rule") or {}).get("groups", []):
+        return 0
 
     req = urllib.request.Request(
         hook_url,
