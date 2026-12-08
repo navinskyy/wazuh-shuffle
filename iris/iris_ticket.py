@@ -19,6 +19,11 @@ CUSTOMER_ID = 1                        # 1 = IrisInitialClient, the default cust
 OPEN_STATUSES = [2, 3, 4, 5]           # New, Assigned, In progress, Pending
 STATUS_NEW = 2
 
+IRIS_URL = IRIS_URL.strip().rstrip("/")
+if "<" in IRIS_URL or "<" in IRIS_API_KEY or IRIS_URL.count(":") != 2:
+    print(json.dumps({"action": "error", "reason": "Set IRIS_URL like https://192.168.1.10:8443 (with the colon before the port) and IRIS_API_KEY at the top of this node", "IRIS_URL": IRIS_URL}))
+    exit()
+
 urllib3.disable_warnings()
 session = requests.Session()
 session.verify = False                 # IRIS uses a self-signed certificate in the lab
