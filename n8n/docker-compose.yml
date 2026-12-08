@@ -1,0 +1,25 @@
+# n8n for the Wazuh lab: a self-hosted, drag-and-drop automation tool.
+# Start:  cd n8n && docker compose up -d      UI: http://<VM_IP>:5678
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    container_name: n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - GENERIC_TIMEZONE=${TZ:-UTC}
+      - TZ=${TZ:-UTC}
+      # The lab serves n8n over plain HTTP, so allow login cookies without HTTPS.
+      - N8N_SECURE_COOKIE=false
+      # Shown in the Webhook node; set N8N_HOST to your VM IP in a .env file.
+      - WEBHOOK_URL=http://${N8N_HOST:-localhost}:5678/
+      - N8N_DIAGNOSTICS_ENABLED=false
+    extra_hosts:
+      # Lets the workflow reach AlertBoard on the VM at http://host.docker.internal:8088
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - n8n_data:/home/node/.n8n
+
+volumes:
+  n8n_data:
