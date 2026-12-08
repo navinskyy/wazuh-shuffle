@@ -27,9 +27,10 @@
 9. [Part 6: Connect Wazuh to Shuffle](#-part-6--connect-wazuh-to-shuffle)
 10. [Part 7: Build the AlertBoard Dashboard](#-part-7--build-the-alertboard-dashboard)
 11. [Part 8: Brute-Force Attack Test](#-part-8--brute-force-attack-test)
-12. [Troubleshooting](#-troubleshooting)
-13. [Lessons Learned](#-lessons-learned)
-14. [Next Labs](#-next-labs)
+12. [Part 9: Use n8n Instead of Shuffle (optional)](#-part-9-use-n8n-instead-of-shuffle-optional)
+13. [Troubleshooting](#-troubleshooting)
+14. [Lessons Learned](#-lessons-learned)
+15. [Next Labs](#-next-labs)
 
 ---
 
@@ -77,6 +78,7 @@ flowchart LR
 | Shuffle UI (HTTPS) | `3443/tcp` | `https://<VM_IP>:3443` |
 | Shuffle OpenSearch | `9201/tcp` | **Remapped** from 9200 to avoid the conflict |
 | **AlertBoard** | `8088/tcp` | `http://<VM_IP>:8088` — custom dashboard |
+| n8n (optional) | `5678/tcp` | `http://<VM_IP>:5678` — see [Part 9](#-part-9-use-n8n-instead-of-shuffle-optional) |
 
 ---
 
@@ -476,6 +478,86 @@ done
 
 ---
 
+## 🔁 Part 9: Use n8n Instead of Shuffle (optional)
+
+[n8n](https://n8n.io) is a self-hosted, drag-and-drop automation tool. It can take Shuffle's place in the middle of the pipeline: Wazuh sends every alert to an n8n webhook, and an n8n workflow decides which ones become alerts on AlertBoard. Nobody creates alerts by hand, and you change the logic by dragging nodes instead of editing code.
+
+```mermaid
+flowchart LR
+    C[🛡️ Wazuh Manager] -->|integration: custom-n8n<br/>full alert JSON| N[🔁 n8n Webhook<br/>:5678]
+    N --> X[Normalize alert] --> F{Level ≥ 5?}
+    F -->|yes| A[📊 AlertBoard<br/>POST /api/alerts]
+    F -->|no| I[Ignore]
+```
+
+Everything for this part is in the [`n8n/`](n8n) folder:
+
+| File | What it is |
+|---|---|
+| [`n8n/docker-compose.yml`](n8n/docker-compose.yml) | Runs n8n on port `5678` with a persistent volume |
+| [`n8n/custom-n8n.py`](n8n/custom-n8n.py) | Wazuh integration that POSTs each alert to n8n (standard library only) |
+| [`n8n/wazuh-alerts-workflow.json`](n8n/wazuh-alerts-workflow.json) | Ready-made workflow to import: Webhook → Normalize → Level filter → AlertBoard |
+
+### 9.1 Start n8n
+```bash
+firewall-cmd --permanent --add-port=5678/tcp && firewall-cmd --reload && systemctl restart docker
+cd ~/wazuh-shuffle/n8n
+echo "N8N_HOST=<VM_IP>" > .env
+docker compose up -d
+```
+Open **`http://<VM_IP>:5678`** and create the owner account.
+
+### 9.2 Import the workflow
+1. **Workflows → Create Workflow**, then **⋯ → Import from File** and pick `n8n/wazuh-alerts-workflow.json`.
+2. Click **Save**, then flip the **Active** toggle (top right). Only active workflows listen on the production URL.
+3. Open the **Wazuh alert (webhook)** node and copy the **Production URL**. It looks like `http://<VM_IP>:5678/webhook/wazuh-alert`.
+
+> [!TIP]
+> The **Create alert on AlertBoard** node posts to `http://host.docker.internal:8088/api/alerts`, which is AlertBoard on the VM as seen from inside the n8n container. If AlertBoard runs elsewhere, change that URL.
+
+### 9.3 Install the Wazuh integration
+Custom integrations must be named `custom-*`. Reuse the `shuffle` launcher, which runs the `.py` file of the same name with Wazuh's bundled Python:
+```bash
+cp n8n/custom-n8n.py /var/ossec/integrations/custom-n8n.py
+cp /var/ossec/integrations/shuffle /var/ossec/integrations/custom-n8n
+chown root:wazuh /var/ossec/integrations/custom-n8n*
+chmod 750 /var/ossec/integrations/custom-n8n*
+```
+
+Add this block to `/var/ossec/etc/ossec.conf` next to the Shuffle one (back it up first, same rules as [Part 6](#-part-6--connect-wazuh-to-shuffle)):
+```xml
+  <integration>
+    <name>custom-n8n</name>
+    <hook_url>http://<VM_IP>:5678/webhook/wazuh-alert</hook_url>
+    <level>3</level>
+    <alert_format>json</alert_format>
+  </integration>
+```
+Wazuh's `level` is set low on purpose: n8n's **Level 5 or higher?** node is now the real filter, so you tune noise from the n8n canvas. Unlike the `shuffle` integration, `custom-n8n` does not skip rule `5710`, so single failed SSH logins reach n8n too.
+
+```bash
+systemctl restart wazuh-manager && systemctl is-active wazuh-manager
+```
+
+> [!NOTE]
+> Keep or remove the Shuffle `<integration>` block. With both, each alert goes to both tools and AlertBoard shows it twice.
+
+### 9.4 Test it
+```bash
+# 1. n8n webhook directly (should add a row on AlertBoard)
+curl -X POST http://<VM_IP>:5678/webhook/wazuh-alert -H "Content-Type: application/json" \
+  -d '{"rule":{"level":10,"id":"5712","description":"n8n test"},"agent":{"name":"demo"},"data":{"srcip":"203.0.113.9","srcuser":"admin"}}'
+
+# 2. The real thing: rerun the brute force from Part 8, then watch
+tail -f /var/ossec/logs/integrations.log     # custom-n8n only logs here on errors
+```
+In n8n, the **Executions** tab shows every alert that came in and which branch it took.
+
+### 9.5 Extend it by dragging nodes
+Add nodes after **Normalize alert** to build the [Next Labs](#-next-labs) without code: an **HTTP Request** to AbuseIPDB for IP reputation, a **Switch** on `severity` to page only on High/Critical, **Send Email** or **Telegram** for notifications, or a ticket in Jira / TheHive.
+
+---
+
 ## 🩺 Troubleshooting
 
 <details>
@@ -661,6 +743,7 @@ If `curl` to the webhook creates a Shuffle run but Wazuh alerts don't, check `<l
 - [Wazuh integrations (`<integration>`)](https://documentation.wazuh.com/current/user-manual/manager/manual-integration.html)
 - [Shuffle documentation](https://shuffler.io/docs)
 - [Shuffle GitHub](https://github.com/Shuffle/Shuffle)
+- [n8n Docker install](https://docs.n8n.io/hosting/installation/docker/)
 - [Python http.server](https://docs.python.org/3/library/http.server.html)
 
 ---
