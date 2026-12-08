@@ -697,7 +697,7 @@ KEY=$(grep '^IRIS_ADM_API_KEY=' ~/iris-web/.env | cut -d= -f2)
 curl -sk -H "Authorization: Bearer $KEY" https://localhost:8443/api/ping
 ```
 
-Expect `{"data": [], "message": "pong", "status": "success"}`.
+Expect `"message": "pong"` and `"status": "success"` in the reply.
 
 Open **`https://<VM_IP>:8443`** in your browser, accept the self-signed certificate, and log in as **`administrator`** with the `IRIS_ADM_PASSWORD` value.
 
